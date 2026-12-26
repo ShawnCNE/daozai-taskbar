@@ -627,7 +627,8 @@ impl App {
                 }
                 return;
             }
-            if system && a.source==AlertSource::Internal && self.settings.system_notify {
+            // 实际停入任务栏时只显示岛内提醒，不让托盘再弹一份相同的通知。
+            if system && a.source==AlertSource::Internal && self.settings.system_notify && self.taskbar_lane.is_none() {
                 let sound = if !self.settings.sound { NotificationSound::Silent }
                     else if a.health().is_some() { NotificationSound::Health }
                     else { NotificationSound::System };
@@ -823,6 +824,29 @@ impl App {
         if clicked {self.touch_consume_notice_click();}
         clicked
     }
+    pub(crate) fn notice_image(&self,a:&Alert)->Option<std::path::PathBuf> {
+        if a.page!=crate::app::TODO_PAGE || a.title!="待办到时间了" {return None;}
+        let mut same=self.todos.items.iter().filter(|task|task.text==a.body);
+        same.next().filter(|task|same.next().is_none() && (task.reminded || task.reminded_on.is_some()))
+            .and_then(|task|task.source_image.clone())
+    }
+    pub(crate) fn activate_internal_notice(&mut self,a:&Alert) {
+        self.notice=None;if a.title=="电量偏低"{return;}if a.page==crate::app::FOCUS_PAGE{
+            self.pomo.completion_pending=false;
+            self.pomo.running=true;
+        }else if a.title==crate::office::RECAP_TITLE {self.office_open(crate::office::View::Recap);
+        }else if a.title==crate::office::WRAP_TITLE {self.office_open(crate::office::View::Wrap);
+        }else if a.title==crate::office::ENDING_TITLE {self.show_page(crate::app::CALENDAR_PAGE);
+        }else if a.page<6{
+            self.show_page(a.page);
+            if a.page==4 {
+                let order=self.todo_order(&self.today);
+                if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
+                    self.todo_first=index;
+                }
+            }
+        }else{self.settings_tab=6;self.open_settings();}
+    }
     pub(crate) fn draw_notice(&mut self, c:&Card,panel:Rect,a:&Alert,_cmds:&mut Vec<Cmd>,_env:&crate::app::Env){
         let nc=c.clipped(0.0,0.0,panel.width(),panel.height());
         #[cfg(windows)]
@@ -970,11 +994,7 @@ impl App {
             let is_sit=a.health()==Some(HealthReminder::Sit);let is_water=a.health()==Some(HealthReminder::Water);let is_focus=a.page==1;let is_power=a.title=="电量偏低";
             notice_icon(&nc,22.0,22.0,a);
             // 到期提醒只保存了标题。同名待办无法区分时，通过列表逐条定位。
-            let image=if a.page==crate::app::TODO_PAGE && a.title=="待办到时间了" {
-                let mut same=self.todos.items.iter().filter(|task|task.text==a.body);
-                same.next().filter(|task|same.next().is_none() && (task.reminded || task.reminded_on.is_some()))
-                    .and_then(|task|task.source_image.clone())
-            }else{None};
+            let image=self.notice_image(a);
             let max=if is_water||is_sit||image.is_some(){125.0}else{195.0};
             nc.centered_text(43.0,14.0,&nc.fit(a.display_title(),11.0,W::Semibold,max),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(43.0,30.0,&nc.fit(&a.display_body(),10.5,W::Regular,max),10.5,W::Regular,theme::GRAY,H::Left);
@@ -994,21 +1014,7 @@ impl App {
                 }
                 let label=if is_focus{crate::tr!("开始", "Start")}else if is_power{crate::tr!("知道了", "Got it")}else{crate::tr!("查看", "View")};
                 if self.notice_button_clicked(&nc,257.0,12.0,60.0,label,"notice-action"){
-                    self.notice=None;if is_power{return;}if is_focus{
-                        self.pomo.completion_pending=false;
-                        self.pomo.running=true;
-                    }else if a.title==crate::office::RECAP_TITLE {self.office_open(crate::office::View::Recap);
-                    }else if a.title==crate::office::WRAP_TITLE {self.office_open(crate::office::View::Wrap);
-                    }else if a.title==crate::office::ENDING_TITLE {self.show_page(crate::app::CALENDAR_PAGE);
-                    }else if a.page<6{
-                        self.show_page(a.page);
-                        if a.page==4 {
-                            let order=self.todo_order(&self.today);
-                            if let Some(index)=order.iter().position(|&i|self.todos.items[i].text==a.body && !self.todos.items[i].done_for(&self.today)){
-                                self.todo_first=index;
-                            }
-                        }
-                    }else{self.settings_tab=6;self.open_settings();}
+                    self.activate_internal_notice(a);
                 }
             }
             if let Some(kind)=a.health() {
@@ -1022,6 +1028,10 @@ impl App {
     /// v0.5.4：可交互音量条。样式参考 oyenza-studio（MIT）的 HUD 音量条：
     /// 圆角胶囊、填充缓动、拖动时加粗并出现手柄；拖动/滚轮改音量，点喇叭静音。
     pub(crate) fn draw_volume_hud(&mut self, nc: &Card) {
+        self.volume_track(nc, HUD_W, HUD_TRACK_W);
+    }
+
+    pub(crate) fn volume_track(&mut self, nc:&Card, width:f32, track_width:f32) {
         let (v, muted) = self.volume_ui.unwrap_or((0, false));
         let v = v.min(100);
         // 喇叭：点击静音 / 恢复
@@ -1032,12 +1042,12 @@ impl App {
             self.pending.push(Cmd::ToggleMute);
         }
         // 滑条：拖动 / 点击定位；滚轮微调
-        let track = nc.hit_drag(HUD_TRACK_X, 8.0, HUD_TRACK_W, 24.0, "volume-track");
+        let track = nc.hit_drag(HUD_TRACK_X, 8.0, track_width, 24.0, "volume-track");
         let mut want: Option<u32> = None;
         if nc.live && (track.dragged_by(egui::PointerButton::Primary) || track.clicked()) {
             if let Some(p) = track.interact_pointer_pos() {
                 let x = nc.to_local(p).x;
-                want = Some((((x - HUD_TRACK_X) / HUD_TRACK_W) * 100.0).clamp(0.0, 100.0).round() as u32);
+                want = Some((((x - HUD_TRACK_X) / track_width) * 100.0).clamp(0.0, 100.0).round() as u32);
             }
         } else if nc.live && track.hovered() {
             let dy = nc.ui.ctx().input(|i| i.raw_scroll_delta.y);
@@ -1060,9 +1070,9 @@ impl App {
         } else { target };
         let h = if pressed { 7.0 } else { 5.0 };
         let y = 19.0 - h / 2.0;
-        nc.fill(HUD_TRACK_X, y, HUD_TRACK_W, h, h / 2.0, Color32::from_white_alpha(if pressed { 46 } else { 34 }));
+        nc.fill(HUD_TRACK_X, y, track_width, h, h / 2.0, Color32::from_white_alpha(if pressed { 46 } else { 34 }));
         if self.volume_a > 0.0 {
-            let w = (HUD_TRACK_W * self.volume_a).max(h);
+            let w = (track_width * self.volume_a).max(h);
             let col = if muted { Color32::from_gray(150) } else { theme::WHITE };
             nc.fill(HUD_TRACK_X, y, w, h, h / 2.0, col);
             nc.fill(HUD_TRACK_X, y + 0.8, (w - 1.2).max(0.0), h * 0.4, h * 0.2, Color32::from_white_alpha(64));
@@ -1071,7 +1081,7 @@ impl App {
             }
         }
         let label = if muted { crate::tr!("静音", "Muted").to_string() } else { format!("{v}%") };
-        nc.centered_text(HUD_W - 26.0, 19.0, &label, 10.5, if pressed { W::Semibold } else { W::Regular }, if muted { theme::GRAY } else { theme::WHITE }, H::Center);
+        nc.centered_text(width - 26.0, 19.0, &label, 10.5, if pressed { W::Semibold } else { W::Regular }, if muted { theme::GRAY } else { theme::WHITE }, H::Center);
     }
 
     pub(crate) fn drink_water(&mut self) {        let hour = self.current_hour;
@@ -4350,7 +4360,9 @@ impl App {
                                 settings_search_focus::row(ui, Target::Delivery, |ui| settings_control_row_right(ui,crate::tr!("提醒方式", "Delivery"),|ui|{
                                     settings_segmented(ui,&mut self.settings.system_notify,&[(false,crate::tr!("仅岛上", "Island Only")),(true,crate::tr!("加系统通知", "Add Windows"))],96.0);
                                 }));
-                                let hint=if self.settings.system_notify {
+                                let hint=if self.settings.system_notify && self.settings.in_taskbar() {
+                                    crate::tr!("停入任务栏时只在岛内提醒，离开任务栏后恢复系统通知", "While docked in the taskbar, alerts stay inside the island. Windows notifications resume when undocked.")
+                                } else if self.settings.system_notify {
                                     crate::tr!("发送 Windows 系统通知时播放声音", "Play a sound with Windows notifications")
                                 } else {
                                     crate::tr!("健康、专注、待办、会议、邮件和插件提醒只响一声，不发系统通知", "Chime for reminders, mail and plugins without a Windows notification")

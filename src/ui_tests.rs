@@ -2154,7 +2154,7 @@ fn issue_quick_keeps_tall_side_panels_inside_the_monitor() {
 }
 
 #[test]
-fn every_notice_opens_above_the_taskbar_even_while_lyrics_play() {
+fn every_taskbar_notice_stays_inside_the_island_even_while_lyrics_play() {
     use crate::{display_layout::Bounds,extras::{Alert,AlertSource},taskbar_lane::Slot};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let bounds=Bounds{left:0,top:0,right:1920,bottom:1200};
@@ -2176,7 +2176,7 @@ fn every_notice_opens_above_the_taskbar_even_while_lyrics_play() {
         let mut h=H::new();
         h.app.settings.dock=crate::model::Dock::Bottom;h.app.settings.taskbar=true;h.app.settings.taskbar_pill=pill;
         h.app.settings.pet=false;h.app.settings.island_lyrics=lyrics;h.app.settings.read_notifications=true;h.app.notification_apps.observe("mail.app","邮件");h.app.settings.qq_only=false;h.app.settings.wechat_notifications=true;h.app.settings.feishu_notifications=true;
-        h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,split:960}));
+        h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,background:None,split:960}));
         h.app.update_taskbar_lane(Some(bounds),ppp);
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"歌曲".into(),artist:"歌手".into(),duration:120.0,playing:lyrics,
             playback_type:crate::smtc::MediaKind::Music,..Default::default()};
@@ -2192,28 +2192,221 @@ fn every_notice_opens_above_the_taskbar_even_while_lyrics_play() {
             let name=format!("{}（歌词 {lyrics}，胶囊 {pill}，{left}）",notice.title);
             if let AlertSource::Messenger(source)=notice.source {h.app.receive_messenger_reminder(crate::app::Unread::of(source));}
             else {h.app.notice=Some(Alert{at:h.t,..notice.clone()});}
-            for _ in 0..50 {island_drag_frame(&mut h,bounds,ppp,away,None);}
+            for _ in 0..50 {
+                island_drag_frame(&mut h,bounds,ppp,away,None);
+                let frame=body(&h);
+                assert!(frame.top()>=1139.5 && frame.bottom()<=1200.5,"{name} 不能上移：{frame:?}");
+                assert!(frame.left()>=left as f32-1.0 && frame.right()<=right as f32+1.0,"{name} 不越过空位：{frame:?}");
+                assert!((frame.center().y-rest.center().y).abs()<1.0,"{name} 中线不能动：{frame:?}");
+            }
             assert!(h.app.notice.is_some(),"{name} 仍在显示");
             assert!(!h.app.compact_notices(),"{name} 不缩成小图标");
             let shown=body(&h);
-            assert!(shown.bottom()<=1140.5 && shown.left()>=0.0 && shown.right()<=1920.0,"{name} 在任务栏上方：{shown:?}");
-            assert!(shown.height()>=38.0*ppp-1.0,"{name} 使用完整横幅：{shown:?}");
-            assert!(h.app.taskbar_embed()<0.01,"{name} 有自己的底色");
+            assert!((shown.height()-rest.height()).abs()<1.0,"{name} 保持常显高度：{shown:?}");
+            assert_eq!(h.app.taskbar_embed()>0.99,!pill,"{name} 底色不跳变");
+            let labels:Vec<_>=h.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.opacity_factor>0.90=> Some((t.galley.text(),t.visual_bounding_rect())),_=>None
+            }).collect();
+            assert!(!labels.is_empty(),"{name} 通知文字可见");
+            if notice.title=="网络连接" {
+                assert!(labels.iter().any(|(text,_)|text.contains("已连接")),"短消息应完整显示：{labels:?}");
+            }
+            for (text,r) in labels {
+                assert!(h.app.last_island.expand(1.5).contains_rect(r),"{name}：{text} {r:?} / {:?}",h.app.last_island);
+                assert!((r.center().y-h.app.last_island.center().y).abs()<1.3,"{name}：{text} 需要居中");
+            }
             let region=h.region;let local=h.app.last_island;
             assert!(region.expand(1.0).contains_rect(local),"{name} 没有被窗口裁掉：{region:?} / {local:?}");
             h.app.notice=None;h.app.alerts.clear();h.app.pending_messengers.clear();
-            for _ in 0..400 {island_drag_frame(&mut h,bounds,ppp,away,None);}
+            h.app.notification_bell_until=0.0;
+            for _ in 0..75 {
+                island_drag_frame(&mut h,bounds,ppp,away,None);
+                assert!((body(&h).center().y-rest.center().y).abs()<1.0,"{name} 退出中线不能动");
+            }
             let back=body(&h);
             assert!((back.min-rest.min).length()<2.0 && (back.max-rest.max).length()<2.0,"{name} 结束后回到任务栏：{back:?} / {rest:?}");
         }
-        // 收起时的短提示也在任务栏上方，左右不出屏。
+        // 短提示和通知共用常显区域。
         h.app.say("这是一条比较长的提示文字，用来检查会不会超出屏幕左边缘");h.app.toast_below=true;
         for _ in 0..30 {island_drag_frame(&mut h,bounds,ppp,away,None);}
         let toast=h.shapes.iter().find_map(|shape|match &shape.shape {
             egui::Shape::Text(text) if text.galley.text().starts_with("这是一条")=>Some(shape.shape.visual_bounding_rect()),_=>None}).expect("短提示可见");
         let toast=toast.translate(-screen.min.to_vec2())*ppp;
-        assert!(toast.left()>=0.0 && toast.right()<=1920.0 && toast.bottom()<=1140.0,"短提示位置：{toast:?}");
+        assert!(body(&h).expand(1.0).contains_rect(toast),"短提示位置：{toast:?} / {:?}",body(&h));
     }}}
+}
+
+#[test]
+#[ignore = "用 DAOZAI_PREVIEW_DIR 指定离屏预览目录"]
+fn taskbar_inline_preview() {
+    use crate::{display_layout::Bounds, extras::{Alert,AlertSource}};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let Some(dest)=std::env::var_os("DAOZAI_PREVIEW_DIR").map(std::path::PathBuf::from) else {return};
+    std::fs::create_dir_all(&dest).unwrap();
+    let bounds=Bounds{left:0,top:0,right:2560,bottom:1440};
+    let mut h=H::new();
+    h.app.settings.dock=crate::model::Dock::Bottom;
+    h.app.settings.taskbar=true;
+    h.app.settings.taskbar_pill=false;
+    h.app.settings.pet=true;
+    h.app.settings.show_battery=false;
+    h.app.settings.show_performance=true;
+    h.app.settings.visible_pages[crate::app::PERFORMANCE_PAGE]=true;
+    h.app.settings.show_weather=true;
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,day:true,code:0,at:chrono::Local::now().timestamp(),..Default::default()});
+    let mut slot=taskbar_test_slot(8,617,false);
+    slot.bar=Bounds{top:1368,..bounds};
+    slot.background=Some([36,30,47]);
+    let scale=1.5;
+    h.app.set_taskbar_slot(Some(slot));h.app.update_taskbar_lane(Some(bounds),scale);
+    let (w,height)=((WIN_W*scale)as usize,(h.app.canvas_height()*scale)as usize);
+    let mut raster=crate::preview_raster::Raster::new(w,height);
+    let mut screen=Rect::NOTHING;
+    for _ in 0..90 { screen=island_drag_frame(&mut h,bounds,scale,None,None); }
+    for i in 0..420 {
+        if i==48 || i==208 {
+            let (title,body)=if i==48 {("待办到时间了","今天 10:00   设计方案评审，请带上修改稿")}else{("网络连接","Wi-Fi · 已连接")};
+            h.app.notice=Some(Alert{source:AlertSource::Internal,title:title.into(),body:body.into(),page:4,at:h.t,duration:1.65,bluetooth:None,meeting:None,unread:None});
+        }
+        let pointer=(326..390).contains(&i).then_some(Pos2::new(65.0,936.0));
+        island_drag_frame(&mut h,bounds,scale,pointer,None);
+        if i%2!=0 || i>=322 && i!=380 {continue;}
+        if i%4==0 || (48..80).contains(&i) || (208..240).contains(&i) {
+            raster.update_textures(&egui::TexturesDelta{set:vec![(egui::TextureId::default(),egui::epaint::ImageDelta::full(h.ctx.fonts(|fonts|fonts.image()),egui::TextureOptions::LINEAR))],..Default::default()});
+        }
+        raster.buf.fill([36.0/255.0,30.0/255.0,47.0/255.0,1.0]);
+        raster.draw(&h.ctx.tessellate(h.shapes.clone(),scale),scale);
+        let mut rgba=Vec::new();raster.to_rgba8(&mut rgba);
+        let image=image::RgbaImage::from_raw(w as u32,height as u32,rgba).unwrap();
+        let crop=if i==380 {height as u32} else {72};
+        image::imageops::crop_imm(&image,(screen.left()*scale).round() as u32,height as u32-crop,if i==380 {720} else {618},crop)
+            .to_image().save(dest.join(format!("{i:03}.png"))).unwrap();
+    }
+}
+
+#[test]
+fn taskbar_three_gauges_share_the_clock_and_weather_center() {
+    use crate::display_layout::Bounds;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=Bounds{left:0,top:0,right:1920,bottom:1200};
+    for ppp in [1.0,1.25,1.5,2.0] {
+        let mut h=H::new();
+        h.app.settings.dock=crate::model::Dock::Bottom;
+        h.app.settings.taskbar=true;
+        h.app.settings.pet=true;
+        h.app.settings.show_battery=false;
+        h.app.settings.show_clock=true;
+        h.app.settings.show_performance=true;
+        h.app.settings.performance_bar=crate::performance::BarStyle::Gauges;
+        h.app.settings.visible_pages[crate::app::PERFORMANCE_PAGE]=true;
+        h.app.settings.show_weather=true;
+        h.app.weather.snapshot=Some(crate::weather::Snapshot{
+            place:"杭州".into(),temp:19.0,day:true,code:0,at:chrono::Local::now().timestamp(),..Default::default()
+        });
+        let mut slot=taskbar_test_slot(8,8+(406.0*ppp) as i32,false);
+        slot.bar.top=bounds.bottom-(48.0*ppp) as i32;
+        h.app.set_taskbar_slot(Some(slot));
+        h.app.update_taskbar_lane(Some(bounds),ppp);
+        for _ in 0..90 {island_drag_frame(&mut h,bounds,ppp,None,None);}
+        let center=h.app.last_island.center().y;
+        let (mut rings,mut letters,mut values)=(0,0,0);
+        let mut clock=false;
+        let mut weather=false;
+        for shape in &h.shapes {
+            match &shape.shape {
+                egui::Shape::Path(path) if path.closed && path.points.len()==96
+                    && (path.stroke.width-2.2).abs()<0.01 => {
+                    let dy=(shape.shape.visual_bounding_rect().center().y-center)*ppp;
+                    assert!(dy.abs()<0.1,"环形轨道偏差 {dy} px");
+                    rings+=1;
+                }
+                egui::Shape::Text(t) => {
+                    let text=t.galley.text();
+                    match text {
+                        "C"|"G"|"M"=> letters+=1,
+                        "09:41"=> {
+                            clock=true;
+                            let ascent=t.galley.rows[0].glyphs[0].pos.y;
+                            let original=(6.0+t.galley.mesh_bounds.center().y-ascent)*ppp;
+                            println!("缩放 {ppp}，原时钟固定基线相对环中心的偏差 {original:.2} px");
+                        }
+                        "19°"=> weather=true,
+                        "—"=>values+=1,
+                        _ if text.ends_with('%')=>values+=1,
+                        _=>continue,
+                    }
+                    let dy=(t.visual_bounding_rect().center().y-center)*ppp;
+                    assert!(dy.abs()<=1.01,"{ppp} 倍缩放，{text} 偏差 {dy} px");
+                }
+                _=>{}
+            }
+        }
+        assert_eq!((rings,letters,values,clock,weather),(3,3,3,true,true));
+    }
+}
+
+#[test]
+fn taskbar_notice_animation_and_resident_alignment() {
+    use crate::{display_layout::Bounds, extras::{Alert,AlertSource}};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let bounds=Bounds{left:0,top:0,right:1920,bottom:1200};
+    for (scale, lane_width) in [(1.0,90),(1.25,500),(1.5,200),(2.0,780)] {
+        let mut h=H::new();
+        h.app.settings.dock=crate::model::Dock::Bottom;
+        h.app.settings.taskbar=true;
+        h.app.settings.pet=false;
+        h.app.settings.show_clock=true;
+        h.app.settings.show_performance=false;
+        h.app.settings.system_notify=true;
+        h.app.settings.notification_preview=true;
+        let mut slot=taskbar_test_slot(6,lane_width+6,false);
+        slot.bar.top=1200-(48.0*scale) as i32;
+        slot.light=true;
+        slot.background=Some([231,236,242]);
+        h.app.set_taskbar_slot(Some(slot));
+        h.app.update_taskbar_lane(Some(bounds),scale);
+        let mut screen=Rect::NOTHING;
+        for _ in 0..90 { screen=island_drag_frame(&mut h,bounds,scale,None,None); }
+        let clock=h.shapes.iter().find_map(|shape|match &shape.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("09:41")=>Some(t.visual_bounding_rect()),_=>None
+        }).expect("常驻时钟");
+        let rest=h.app.last_island;
+        assert!((clock.center().y-rest.center().y).abs()<0.8,"时钟应在中线：{clock:?} / {rest:?}");
+        assert!(clock.left()-rest.left()<9.0,"左侧留白：{clock:?} / {rest:?}");
+        h.app.alert("待办到时间了","准备周会材料",4,true);
+        for _ in 0..28 { island_drag_frame(&mut h,bounds,scale,None,None); }
+        assert!(!h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Notify(..))),"岛内提醒不再重复发系统横幅");
+        h.app.notice=Some(Alert{source:AlertSource::Internal,title:"系统音量".into(),body:"65%".into(),
+            page:0,at:h.t,duration:2.0,bluetooth:None,meeting:None,unread:None});
+        h.app.volume_ui=Some((65,false));
+        for _ in 0..36 {island_drag_frame(&mut h,bounds,scale,None,None);}
+        let wide=h.app.last_island;
+        assert!(wide.width()>rest.width()+5.0 && wide.width()*scale<=lane_width as f32+1.0);
+        assert!((wide.left()-rest.left()).abs()<1.0);
+        if wide.width()>120.0 {
+            let track=h.ctx.read_response(egui::Id::new(("card-drag",true,"volume-track"))).unwrap().interact_rect;
+            let point=track.center()-screen.min.to_vec2();
+            for down in [None,Some(true),Some(false)] {island_drag_frame(&mut h,bounds,scale,Some(point),down);}
+            assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::SetVolume(49..=51))),"音量条可点击");
+        }
+        h.app.notice=None;
+        let mut steps=0;
+        let mut last=wide.width();
+        for _ in 0..60 {
+            island_drag_frame(&mut h,bounds,scale,None,None);
+            let now=h.app.last_island;
+            assert!((now.center().y-rest.center().y).abs()<0.8);
+            assert!(now.width()<=last+0.2);
+            if last-now.width()>0.1 {steps+=1;}
+            last=now.width();
+        }
+        assert!(steps>=4 && (last-rest.width()).abs()<1.0,"渐进复位：{steps} / {last} / {rest:?}");
+        let hover=rest.center()-screen.min.to_vec2();
+        for _ in 0..90 {island_drag_frame(&mut h,bounds,scale,Some(hover),None);}
+        assert!(h.app.open);
+        assert!(h.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Rect(r)
+            if r.fill==egui::Color32::from_rgb(231,236,242) && r.rect.width()>400.0)),"悬浮面板使用任务栏取色");
+    }
 }
 
 #[test]
@@ -2224,7 +2417,7 @@ fn taskbar_dock_ignores_shapes_that_do_not_fit_it() {
     assert!(h.app.effective_minimal());
     h.app.settings.taskbar=true;
     let bounds=crate::display_layout::Bounds{left:0,top:0,right:1920,bottom:1200};
-    let slot=crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{top:1140,..bounds},left:15,right:620,anchor_right:false,light:true,split:960};
+    let slot=crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{top:1140,..bounds},left:15,right:620,anchor_right:false,light:true,background:None,split:960};
     h.app.set_taskbar_slot(Some(slot));h.app.update_taskbar_lane(Some(bounds),1.25);
     assert!(h.app.pill() && !h.app.effective_minimal(),"任务栏里始终显示完整内容");
     assert_eq!(h.app.island_palette(),Some(crate::skin_paint::TASKBAR_LIGHT),"浅色任务栏用深色文字");
@@ -2235,7 +2428,7 @@ fn taskbar_dock_ignores_shapes_that_do_not_fit_it() {
 }
 
 fn taskbar_test_slot(left:i32,right:i32,anchor_right:bool)->crate::taskbar_lane::Slot {
-    crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{left:0,top:1140,right:1920,bottom:1200},left,right,anchor_right,light:false,split:960}
+    crate::taskbar_lane::Slot{window:1,bar:crate::display_layout::Bounds{left:0,top:1140,right:1920,bottom:1200},left,right,anchor_right,light:false,background:None,split:960}
 }
 
 #[test]
@@ -2437,7 +2630,7 @@ fn taskbar_dock_rests_in_the_slot_and_opens_above_the_taskbar() {
             h.app.settings.taskbar=true;
             h.app.settings.island_shape=shape;
             h.app.set_minimal(minimal);
-            h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,split:960}));
+            h.app.set_taskbar_slot(Some(Slot{window:1,bar,left,right,anchor_right,light:false,background:None,split:960}));
             h.app.update_taskbar_lane(Some(bounds),ppp);
             let mut screen=Rect::NOTHING;
             for _ in 0..90 {screen=island_drag_frame(&mut h,bounds,ppp,None,None);}
@@ -2482,7 +2675,7 @@ fn taskbar_dock_rests_in_the_slot_and_opens_above_the_taskbar() {
             for _ in 0..60 {island_drag_frame(&mut h,bounds,ppp,Some(Pos2::new(900.0,200.0)),None);}
             if h.app.notice.is_some() {
                 let notice=body(&h,screen);
-                assert!(notice.bottom()<=1141.0 && notice.left()>=0.0,"横幅停在任务栏上沿：{notice:?}");
+                assert!(notice.top()>=1139.5 && notice.bottom()<=1200.5 && notice.left()>=left as f32-1.0 && notice.right()<=right as f32+1.0,"通知留在任务栏空位里：{notice:?}");
             }
             // 空位消失后按底部停靠显示。
             h.app.set_taskbar_slot(None);

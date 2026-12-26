@@ -9,6 +9,7 @@ use crate::model::TaskbarSpot;
 /// 与相邻按钮、屏幕边缘的间隔（未缩放的逻辑点）。
 const BUTTON_GAP: f32 = 8.0;
 const EDGE_GAP: f32 = 12.0;
+const LEFT_GAP: f32 = 5.0;
 /// 放得下一个常驻组件的最小空位。
 const MIN_WIDTH: f32 = 76.0;
 /// 另一处空位宽出这么多才搬过去，图标增减时不来回跳。
@@ -26,6 +27,8 @@ pub struct Slot {
     pub anchor_right: bool,
     /// 任务栏是浅色。
     pub light: bool,
+    /// 任务栏空白处的合成色。系统遮挡、锁屏或取色失败时按主题回退。
+    pub background: Option<[u8; 3]>,
     /// 拖到任务栏时，落在这条横坐标左边放左侧，右边放托盘旁。
     pub split: i32,
 }
@@ -82,8 +85,8 @@ fn free_slot(window: isize, bar: Bounds, occupied: &[(i32, i32)], scale: f32, sp
     for (left, right) in occupied.into_iter().chain([(bar.right, bar.right)]) {
         if left > from {
             let slot = Slot {
-                window, bar, light: false, split: 0, anchor_right: from != bar.left,
-                left: from + px(if from == bar.left { EDGE_GAP } else { BUTTON_GAP }),
+                window, bar, light: false, background: None, split: 0, anchor_right: from != bar.left,
+                left: from + px(if from == bar.left { LEFT_GAP } else { BUTTON_GAP }),
                 right: left - px(if left == bar.right { EDGE_GAP } else { BUTTON_GAP }),
             };
             if slot.right - slot.left >= px(MIN_WIDTH) { slots.push(slot); }
@@ -240,6 +243,22 @@ mod watch {
             w!("SystemUsesLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size)).is_ok() && value != 0
     }
 
+    // 仅在已有的后台扫描中读取岛体外、按钮前的空隙，不截屏，不在渲染线程取色。
+    unsafe fn background(hwnd: HWND, slot: &Slot) -> Option<[u8; 3]> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        let x = if slot.anchor_right { slot.right + 3 } else { slot.left - 3 };
+        let y = (slot.bar.top + slot.bar.bottom) / 2;
+        if x < slot.bar.left || x >= slot.bar.right { return None; }
+        let owner = WindowFromPoint(POINT { x, y });
+        if owner != hwnd && GetAncestor(owner, GA_ROOT) != hwnd { return None; }
+        let dc = GetDC(None);
+        if dc.is_invalid() { return None; }
+        let rgb = GetPixel(dc, x, y).0;
+        ReleaseDC(None, dc);
+        (rgb != u32::MAX).then_some([rgb as u8, (rgb >> 8) as u8, (rgb >> 16) as u8])
+    }
+
     unsafe fn scan(ui: &IUIAutomation, target: Target, previous: Option<Slot>) -> Scan {
         let Some((hwnd, bar)) = find_bar(target, previous.map(|slot| slot.window)) else { return Scan::Missing };
         let Ok(mut occupied) = buttons(ui, hwnd, bar) else { return Scan::Unreadable };
@@ -248,8 +267,14 @@ mod watch {
             occupied.push((tray.left, tray.right));
         }
         occupied.extend(foreign_children(hwnd));
-        let light = light_taskbar();
-        Scan::Read(free_slot(hwnd.0 as isize, bar, &occupied, target.scale, target.spot, previous).map(|slot| Slot { light, ..slot }))
+        Scan::Read(free_slot(hwnd.0 as isize, bar, &occupied, target.scale, target.spot, previous).map(|slot| {
+            let theme = light_taskbar();
+            let background = background(hwnd, &slot).or_else(|| {
+                previous.filter(|old| old.window == slot.window && old.bar == bar && old.light == theme)?.background
+            });
+            let light = background.map_or(theme, |[r,g,b]| 299*r as u32 + 587*g as u32 + 114*b as u32 > 146_000);
+            Slot { light, background, ..slot }
+        }))
     }
 
     unsafe fn buttons(ui: &IUIAutomation, hwnd: HWND, bar: Bounds) -> windows::core::Result<Vec<(i32, i32)>> {
@@ -327,7 +352,7 @@ mod tests {
     #[test]
     fn centered_icons_leave_the_left_side_free() {
         let slot = free_slot(1, BAR, &[(630, 1291), (1479, 1920)], 1.25, TaskbarSpot::Auto, None).unwrap();
-        assert_eq!((slot.left, slot.right, slot.anchor_right), (15, 620, false));
+        assert_eq!((slot.left, slot.right, slot.anchor_right), (6, 620, false));
     }
 
     #[test]
@@ -354,7 +379,7 @@ mod tests {
         let pick = |spot, previous| free_slot(1, BAR, &buttons, 1.25, spot, previous).unwrap();
         let auto = pick(TaskbarSpot::Auto, None);
         let tray = pick(TaskbarSpot::Tray, Some(auto));
-        assert_eq!((auto.left, tray.left, tray.right, tray.anchor_right), (15, 1210, 1469, true));
+        assert_eq!((auto.left, tray.left, tray.right, tray.anchor_right), (6, 1210, 1469, true));
         assert_eq!(pick(TaskbarSpot::Left, Some(tray)), auto);
         assert!(auto.right < auto.split && auto.split < tray.left, "分界落在图标区：{}", auto.split);
         // 指定的一侧放不下时用剩下的空位。
@@ -372,7 +397,7 @@ mod tests {
     #[test]
     fn lane_keeps_the_panel_on_screen_and_the_pill_at_its_anchor() {
         let screen = Bounds { top: 0, ..BAR };
-        let slot = Slot { window: 1, bar: BAR, left: 15, right: 620, anchor_right: false, light: false, split: 960 };
+        let slot = Slot { window: 1, bar: BAR, left: 15, right: 620, anchor_right: false, light: false, background: None, split: 960 };
         let lane = Lane::new(&slot, screen, 1.25).unwrap();
         assert_eq!((lane.center, lane.height), (300, 48.0));
         let left = lane.center as f32 + (lane.body_center(100.0) - 50.0) * 1.25;

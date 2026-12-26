@@ -237,7 +237,11 @@ impl App {
         }
     }
 
-    fn open_plugin_notice(&mut self, source: &str, id: &str, cmds: &mut Vec<Cmd>) {
+    pub(crate) fn taskbar_plugin_caption(&self, source:&str, id:&str)->Option<&str> {
+        self.plugin_notice_ui.find(source,id).map(|notice| notice_title(notice,false))
+    }
+
+    pub(crate) fn open_plugin_notice(&mut self, source: &str, id: &str, cmds: &mut Vec<Cmd>) {
         if self.plugin_notice_ui.opening.iter().any(|(s, i)| s == source && i == id) {
             return;
         }

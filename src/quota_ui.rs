@@ -595,7 +595,9 @@ impl App {
                     if let Some(text)=self.quota.balance_text(&a.id){
                         let wallet=snapshot.and_then(|s|s.wallet.as_ref());
                         let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
-                        c.text(icon_x+18.0,21.0,&text,theme::size::PILL_CLOCK,W::Bold,color,H::Left);
+                        if self.taskbar_lane.is_some() {
+                            c.centered_text(icon_x+18.0,15.0,&text,theme::size::PILL_CLOCK,W::Bold,color,H::Left);
+                        } else { c.text(icon_x+18.0,21.0,&text,theme::size::PILL_CLOCK,W::Bold,color,H::Left); }
                     }else if loading{
                         let active=(self.t*3.0) as usize%3;
                         for dot in 0..3{c.circle(icon_x+20.0+dot as f32*5.0,15.0,1.65,theme::GRAY.gamma_multiply(if dot==active{1.0}else{0.35}));}

@@ -1059,6 +1059,12 @@ pub fn clock_width(c:&Card,text:&str,size:f32)->f32 {
     let (digits,period,_) = clock_parts(text);
     c.text_w(digits,size,W::Bold) + if period.is_empty() {0.0} else {4.0+c.text_w(period,size*0.72,W::Semibold)}
 }
+/// 时钟按数字的可见中线对齐，上午/下午标记沿用同一中线。
+pub(crate) fn clock_baseline(c:&Card, cy:f32, text:&str, size:f32)->f32 {
+    let g = c.galley(clock_parts(text).0, size, W::Bold, theme::WHITE);
+    let ascent = g.rows.first().and_then(|r| r.glyphs.first()).map_or(size*c.s, |g| g.pos.y);
+    cy + (ascent - g.mesh_bounds.center().y) / c.s
+}
 pub fn clock(c:&Card,x:f32,y:f32,text:&str,size:f32) {
     let (digits,period,suffix)=clock_parts(text);
     let mut number_x=x;

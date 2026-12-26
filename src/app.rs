@@ -3,6 +3,8 @@
 //!
 //! 时间一律来自 `Env::t`（秒），不直接读系统时钟，所以录屏可逐帧复现。
 
+#[path = "taskbar_ui.rs"]
+mod taskbar_ui;
 use crate::extras::{Alert, HealthReminder, PetState};
 use crate::anim::{self, lerp, smoothstep, Spring};
 use crate::bar_layout::{self as bar, Layout};
@@ -1159,8 +1161,9 @@ pub struct App {
     /// 拖动时可以放进去的任务栏空位。
     taskbar_drop:Option<crate::taskbar_lane::Slot>,
     pub(crate) taskbar_lane:Option<crate::taskbar_lane::Lane>,
-    /// 0 = 落在任务栏里，1 = 停在任务栏上沿（展开或横幅）。
+    /// 0 = 落在任务栏里，1 = 主动展开到任务栏上沿。
     pub(crate) taskbar_lift:Spring,
+    taskbar_notice: taskbar_ui::Transition,
     browser_at_top:bool,
     browser_minimal_active:bool,
     /// 「跟随鼠标」的换屏状态与光标所在的屏幕。
@@ -1467,7 +1470,7 @@ impl App {
             settings_plugin:None,
             #[cfg(windows)]
             island_hotkey_error: false,
-            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
+            forced_open_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_notice:Default::default(), taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
             notification_bell_until: 0.0, notification_bell_at: -10.0, message_light: Default::default(), notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
@@ -2856,7 +2859,7 @@ impl App {
             && !self.browser_minimal_active && !self.hotkey_minimal && !self.follow.minimal()
     }
     pub(crate) fn compact_notices(&self)->bool {
-        // 任务栏里没有放小图标的余地，提示统一在任务栏上方弹出。
+        // 任务栏提示在岛内独占一行，播放歌词时也不另挂通知徽标。
         if self.taskbar_lane.is_some() {return false;}
         #[cfg(windows)]
         if self.notice.as_ref().is_some_and(|a| matches!(a.source, crate::extras::AlertSource::Plugin { .. })) {
@@ -3049,6 +3052,11 @@ impl App {
         }else{mail}
     }
     fn base_size(&self) -> (f32, f32) {
+        if let Some(lane) = self.taskbar_lane {
+            let rest = if self.island_lyrics_active() { self.lyric_bar_width() } else { self.resident.target.width };
+            let width = rest.max(self.taskbar_notice.width()).min(self.resident_limit());
+            return (width, BAR_H.min(lane.height));
+        }
         if !self.compact_notices()&&!self.open {
             if let Some(a)=&self.notice {let (width,height)=self.notice_size(a);return (width+self.pet_space(),height);}
         }
@@ -3068,7 +3076,7 @@ impl App {
     /// 常驻区比展开面板还宽时（比如开了综合监测），展开、收起途中岛宽会先窄于常驻内容。
     /// 这时常驻内容跟着岛宽一起等比收拢，而不是被岛的边缘直接切掉。
     fn resident_squeeze(&self)->f32 {
-        if self.side()||self.island_lyrics_active()||self.notice.is_some() {return 1.0;}
+        if self.side()||self.island_lyrics_active()||self.notice.is_some() && self.taskbar_lane.is_none() {return 1.0;}
         let content=self.resident.target.width.min(self.resident_limit());
         (self.w.pos/content.max(1.0)).clamp(0.5,1.0)
     }
@@ -3111,7 +3119,7 @@ impl App {
     /// 按本帧的像素比换算任务栏空位。
     pub fn update_taskbar_lane(&mut self,screen:Option<crate::display_layout::Bounds>,ppp:f32) {
         let lane=self.taskbar_slot.zip(screen).and_then(|(slot,screen)|crate::taskbar_lane::Lane::new(&slot,screen,ppp));
-        if lane.is_some()!=self.taskbar_lane.is_some() {self.taskbar_lift.snap(if self.taskbar_raised() {1.0}else{0.0});}
+        if lane.is_some()!=self.taskbar_lane.is_some() {self.taskbar_lift.snap(if self.open {1.0}else{0.0});}
         self.taskbar_lane=lane;
     }
 
@@ -3172,10 +3180,7 @@ impl App {
         (self.page_width.pos-width)*match self.dock() {model::Dock::Left=>0.0,model::Dock::Right=>1.0,_=>0.5}
     }
 
-    /// 横幅和展开面板停在任务栏上沿，收起的胶囊落在任务栏中间。
-    fn taskbar_raised(&self)->bool {self.open || self.notice.is_some() && !self.compact_notices()}
-
-    /// 内容直接嵌在任务栏里的程度：1 = 不画岛体底色，展开或弹出提示时降到 0。
+    /// 只有主动展开才离开任务栏。通知沿用常驻条的底色和中线。
     pub(crate) fn taskbar_embed(&self)->f32 {
         if self.taskbar_lane.is_none() || self.settings.taskbar_pill {return 0.0;}
         1.0-smoothstep(0.0,0.35,self.taskbar_lift.pos)
@@ -3372,7 +3377,7 @@ impl App {
         self.update_mail_code_alerts(env);
         if self.tick_alerts() && self.settings.notifications && !env.screen_locked && !env.fullscreen_hidden {
             if let Some(alert) = &self.notice {
-                if self.settings.sound && !self.settings.system_notify && alert.can_chime() {
+                if self.settings.sound && (!self.settings.system_notify || self.taskbar_lane.is_some()) && alert.can_chime() {
                     self.pending.push(Cmd::PlayReminderSound);
                 }
                 // 展开时没有横幅，只显示内置提醒标题，避免泄露邮件、会议和待办正文。
@@ -3385,7 +3390,7 @@ impl App {
         let light_allowed=self.settings.message_light && !self.open && !env.fullscreen_hidden && !env.screen_locked;
         let arrival=self.message_light.observe(self.notice.as_ref(),self.t,light_allowed);
         if !self.settings.message_light || env.fullscreen_hidden || env.screen_locked {self.message_light.stop();}
-        if arrival==Some(crate::message_light::Arrival::FollowUp) && !self.compact_notices() && bar::animations_enabled() {
+        if self.taskbar_lane.is_none() && arrival==Some(crate::message_light::Arrival::FollowUp) && !self.compact_notices() && bar::animations_enabled() {
             // 横幅已经展开，轻轻一顿提示又来了一条。
             self.w.vel+=110.0;
             self.h.vel+=46.0;
@@ -3492,17 +3497,23 @@ impl App {
             }).collect();
             layout.reorder(&order);
         }
-        if self.taskbar_lane.is_some() {layout.fit(self.resident_limit(),0.8,&[bar::BELL,bar::PET]);}
+        if let Some(lane) = self.taskbar_lane {
+            layout.fit(self.resident_limit(),0.8,&[bar::BELL,bar::PET]);
+            if !lane.anchor_right {
+                layout.trim_padding(if self.settings.taskbar_pill { 10.0 } else { 5.0 });
+            }
+        }
         if self.pet_enabled() {
-            if let Some(a)=self.notice.as_ref().filter(|_|!self.compact_notices()&&!self.open){layout.x[bar::PET]=Some(22.0-(self.notice_size(a).0+self.pet_space())/2.0);}
+            if let Some(a)=self.notice.as_ref().filter(|_|self.taskbar_lane.is_none()&&!self.compact_notices()&&!self.open){layout.x[bar::PET]=Some(22.0-(self.notice_size(a).0+self.pet_space())/2.0);}
             else if self.island_lyrics_active() {layout.x[bar::PET]=Some(60.0-self.lyric_bar_width()/2.0);}
         }
-        let centered=!self.island_lyrics_active() && (self.notice.is_none() || self.open);
+        let centered=!self.island_lyrics_active() && (self.taskbar_lane.is_some() || self.notice.is_none() || self.open);
         self.resident.step(layout,dt,ctx.style().animation_time>0.0&&bar::animations_enabled(),centered);
         if self.opts.fetch_lyrics {
             self.poll_lyrics();
         }
         self.update_island_lyric_layout(&ctx);
+        self.update_taskbar_notice(ui, win, dt, env.screen_locked || env.fullscreen_hidden);
 
         // 胶囊皮肤悬浮在屏幕顶边下方。
         let pill = self.pill();
@@ -3605,7 +3616,7 @@ impl App {
             (area.left()..area.right()).contains(&point.x) && (area.top()..area.bottom()).contains(&point.y)
         });
         // 先注册背景按钮，让后绘制的时钟、音乐和常驻入口优先处理各自的点击。
-        let click_open = self.settings.expand_on_click && !self.open && can_keep_hover
+        let click_open = self.settings.expand_on_click && !self.open && can_keep_hover && !self.taskbar_notice.visible()
             && !self.follow.minimal() && !self.touch_hover_guard && !self.drag_hot
             && (self.compact_notices() || self.notice.is_none())
             && ui.interact(hit,ui.id().with("click-open-island"),egui::Sense::click()).clicked() && inside;
@@ -3831,7 +3842,7 @@ impl App {
                 self.leave_since=Some(self.t-LEAVE_DELAY-1.0);
             }
         }
-        let hover_wants_open = (self.open || !self.settings.expand_on_click)
+        let hover_wants_open = (self.open || !self.settings.expand_on_click) && !self.taskbar_notice.visible()
             && (page_hover || self.open && opening_area_hovered) && !self.hover_lock && !self.touch_hover_guard
             && (self.compact_notices() || self.notice.is_none() || self.open);
         let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || (self.open && self.t<self.touch_hold_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || self.shelf_reorder.is_some() || self.office.dragging() || (self.is_editing() && self.open);
@@ -3897,7 +3908,7 @@ impl App {
         let (offset,messenger_rect,notice_rect)=self.bar_parts(win,panel);
         let panel=panel.translate(offset);
         let cx=panel.center().x;
-        let pet_fit=if p<0.3 && self.notice.is_none() && (self.pet_a>0.004 || self.pet_enabled()) {self.resident_fit()}else{1.0};
+        let pet_fit=if p<0.3 && (self.notice.is_none() || self.taskbar_lane.is_some()) && (self.pet_a>0.004 || self.pet_enabled()) {self.resident_fit()}else{1.0};
         self.update_pet(env,cx+self.resident.position(bar::PET)*pet_fit,panel.top());
         let appear=self.messenger_appear();
         let outside_badge=messenger_rect.filter(|_|appear>0.02);
@@ -3957,21 +3968,26 @@ impl App {
             self.fluid.advance(env.t,dt);
         }
         let embed = self.taskbar_embed();
+        let taskbar_fill = self.taskbar_fill();
         let mut body_painter = painter.clone();
         if embed > 0.0 {
             body_painter.multiply_opacity(1.0 - embed);
             // 极淡的底：分层画面据此确认岛体已经画好，鼠标也不会从字缝漏到任务栏。
             painter.rect_filled(body, radius, Color32::from_black_alpha(3));
             let hover = ctx.animate_bool_with_time(egui::Id::new("taskbar-hover"), inside && !self.open, 0.12) * embed;
-            let highlight = if self.taskbar_slot.is_some_and(|slot| slot.light) { Color32::from_rgba_premultiplied(150, 150, 150, 150) } else { Color32::from_rgba_premultiplied(20, 20, 20, 20) };
+            let highlight = if self.taskbar_slot.is_some_and(|slot| slot.light) { Color32::from_black_alpha(12) } else { Color32::from_white_alpha(16) };
             painter.rect_filled(body, 5.0, paint::alpha(highlight, hover));
         }
-        let animated_surface = !self.glassy() && skin.has_animated_surface() && embed < 0.99
+        let animated_surface = taskbar_fill.is_none() && !self.glassy() && skin.has_animated_surface() && embed < 0.99
             && !(skin.is_lens() && env.material_active)
             && !minimal_pill && body.width() >= 12.0 && body.height() >= 12.0;
         let surface_motion = animated_surface && !env.screen_locked && !env.fullscreen_hidden
             && bar::animations_enabled();
-        let _body_slot = (!self.glassy()).then(|| self.paint_body(&body_painter, body, flare, flare_h, radius, feather));
+        let _body_slot = if let Some(fill) = taskbar_fill {
+            Some(body_painter.rect_filled(body, radius, fill))
+        } else {
+            (!self.glassy()).then(|| self.paint_body(&body_painter, body, flare, flare_h, radius, feather))
+        };
         if animated_surface {
             let brightness = lerp(if inside { 1.0 } else { 0.78 }, 0.64, pc);
             crate::animated_skin::draw(&body_painter, body, radius, (!pill).then_some((dock, flare, flare_h)),
@@ -3979,7 +3995,7 @@ impl App {
         }
         #[cfg(all(windows, feature = "sdk-material"))]
         // 材质由 GPU 回调绘制，不受 multiply_opacity 影响，换屏淡出淡入时和毛玻璃底板一起撤下。
-        let material_layer = (env.material_active && alpha >= 0.5 && embed < 0.5).then(|| {
+        let material_layer = (taskbar_fill.is_none() && env.material_active && alpha >= 0.5 && embed < 0.5).then(|| {
             let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
             let notch=(!pill).then_some((flare,flare_h));
             let fallback = if self.glassy() {
@@ -4049,7 +4065,21 @@ impl App {
         let banner=!self.compact_notices()&&self.notice.is_some()&&!self.open;
         let restoring_lyrics=!self.open&&self.notice.is_none()&&self.island_lyrics_active()&&self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()||a.source!=crate::extras::AlertSource::Internal);
         let fading_hud=!self.compact_notices()&&!self.open&&self.hud_notice.as_ref().is_some_and(|a|a.is_hud())&&(banner||self.hud_alpha>0.003);
-        if fading_hud {
+        let inline = self.taskbar_lane.is_some() && !self.open && self.taskbar_notice.visible();
+        let resident_alpha = if inline { self.taskbar_notice.resident_alpha() } else { 1.0 };
+        // 加长朝空位方向进行，淡出中的常驻组件仍停在原位。
+        let resident_dx = self.taskbar_lane.filter(|_| !self.open && pc < 0.001).map_or(0.0, |lane| {
+            let rest = if self.island_lyrics_active() { self.lyric_bar_width() } else { self.resident.target.width };
+            (panel.width()-rest).max(0.0) * if lane.anchor_right { 0.5 } else { -0.5 }
+        });
+        if inline {
+            if resident_alpha > 0.002 {
+                let header = base.ghost().faded(resident_alpha).shifted(resident_dx, -3.0 * (1.0 - resident_alpha));
+                self.resident_header(&header,panel,cx+resident_dx,pc,reveal,env,resident_day.as_ref(),&mut cmds);
+            }
+            let card = Card::new(ui, panel.min, clip);
+            if self.draw_taskbar_notice(&card, panel, &mut cmds) { top_bar_notice = Some(clip); }
+        } else if fading_hud && self.taskbar_lane.is_none() {
             let from=if self.taskbar_lane.is_some() && self.island_lyrics_active() {self.lyric_bar_width()}else{self.resident.target.width};let to=HUD_W+self.pet_space();
             let width_progress=if (to-from).abs()<1.0 {if banner{1.0}else{0.0}}else{((self.w.pos-from)/(to-from)).clamp(0.0,1.0)};
             let (opacity,header_opacity)=if banner {(self.hud_alpha*smoothstep(0.45,0.85,width_progress),1.0-smoothstep(0.05,0.40,width_progress))}
@@ -4063,14 +4093,14 @@ impl App {
                 if interactive && a.title=="系统音量" {top_bar_notice=Some(clip);}
                 self.draw_notice(&overlay,panel,&a,&mut cmds,env);
             }
-        }else if banner {
+        }else if banner && self.taskbar_lane.is_none() {
             if let Some(a)=self.notice.clone(){
                 let clip=panel.intersect(ui.max_rect());
                 top_bar_notice=Some(clip);
                 self.draw_notice(&Card::new(ui,panel.min+Vec2::new(self.pet_space(),0.0),clip),panel,&a,&mut cmds,env);
             }
         }else if !plugin_notice_detail && (!minimal_pill || pc > 0.0) {
-            self.resident_header(&base, panel, cx, if restoring_lyrics{0.0}else{pc}, reveal, env, resident_day.as_ref(), &mut cmds);
+            self.resident_header(&base.shifted(resident_dx,0.0), panel, cx+resident_dx, if restoring_lyrics{0.0}else{pc}, reveal, env, resident_day.as_ref(), &mut cmds);
         }
         if let Some(rect)=notice_rect {
             let c=Card::new(ui,rect.min,rect.intersect(ui.max_rect()));
@@ -4129,11 +4159,13 @@ impl App {
         if self.office.meeting.is_some() && self.notice.is_none() && self.hud_alpha<0.01 && !minimal_pill && !minimal_strip && pc<0.3 {
             self.draw_meeting_line(&painter.with_clip_rect(win),panel,radius,1.0-smoothstep(0.0,0.3,pc),crate::calendar_ui::calendar_now(env));
         }
-        let pet_alpha=self.pet_a*(1.0-smoothstep(0.0,0.3,pc));
+        let pet_alpha=self.pet_a*resident_alpha*(1.0-smoothstep(0.0,0.3,pc));
         if pet_alpha>0.004 && !minimal_pill {
-            let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
+            let y=if self.taskbar_lane.is_some() {
+                0.5+(h-BAR_H)*0.5*(1.0-smoothstep(0.0,0.08,pc))-3.0*(1.0-resident_alpha)
+            } else {(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0};
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
-            self.pet.draw(&base.scaled(cx-origin.x,15.0,pet_fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
+            self.pet.draw(&base.shifted(resident_dx,0.0).scaled(cx-origin.x,15.0,pet_fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
         }
         let previous_scroll=self.content_scroll.take();
         self.todo_input_rect = None;
@@ -4169,17 +4201,14 @@ impl App {
             if !self.toast_below {self.toast_layer(&c,if self.page==OFFICE_PAGE {self.settings.office_size.height()-58.0}else{106.0});}
         }
         // 岛下的确认提示使用独立裁剪区域，收起时跟随岛体下沿。
-        let floating_toast=if self.toast_below && self.toast.is_some() {
+        let floating_toast=if self.toast_below && self.toast.is_some() && (self.taskbar_lane.is_none() || self.open) {
             // 侧边停靠：提示出现在胶囊正下方，靠边时向内挪，保证完整显示。
             let toast_origin=if side {
                 let center=if dock==model::Dock::Left {panel.center().x.max(win.left()+90.0)} else {panel.center().x.min(win.right()-90.0)};
                 Pos2::new(center-self.page_width.pos/2.0,panel.top())
-            } else if let Some(lane)=self.taskbar_lane {
-                // 胶囊在任务栏里，提示放到任务栏上方，靠屏幕边时向内挪。
-                let bounds=self.screen.map_or(win,|screen|screen.intersect(win));
-                let (low,high)=(bounds.left()+176.0,bounds.right()-176.0);
-                let center=if low<=high {panel.center().x.clamp(low,high)}else{bounds.center().x};
-                Pos2::new(center-self.page_width.pos/2.0,panel.top().min(win.bottom()-lane.height))
+            } else if self.taskbar_lane.is_some() {
+                // 主动展开时短提示也留在面板内部。
+                Pos2::new(panel.center().x-self.page_width.pos/2.0,panel.bottom())
             } else {origin};
             let from=crate::skin_paint::shape_count(&ctx,layer);
             let toast=self.toast_layer(&Card::new(ui,toast_origin,win),if bottom {-36.0}else{h+8.0});
@@ -4229,6 +4258,7 @@ impl App {
             Rect::from_center_size(Pos2::new(cx, top + (bh * SWELL.1 + 12.0) / 2.0), Vec2::new(bw * SWELL.0 + 24.0, bh * SWELL.1 + 12.0))
         };
         region=orient(region);
+        if self.taskbar_lane.is_some() { region = region.union(panel.expand(1.0)); }
         if click_strip && !self.open {region=panel;}
         if !self.open {self.nav_hold=None;}
         let nav_hold=self.nav_hold.map(|(_,at)|Rect::from_center_size(at,Vec2::splat((NAV_ARROW_HIT_RADIUS+4.0)*2.0)));
@@ -4304,7 +4334,7 @@ impl App {
             TODO_PAGE => !self.todo_pop.settled(1.0),
             _ => false,
         };
-        let interactive_transition=closing_tail || message_light || (self.hold_slot>0.0 && self.hold_slot<1.0) || resizing || page_transition || scrolling || shelf_scrolling || water_view_transition
+        let interactive_transition=self.taskbar_notice.moving() || closing_tail || message_light || (self.hold_slot>0.0 && self.hold_slot<1.0) || resizing || page_transition || scrolling || shelf_scrolling || water_view_transition
             || self.position_drag.is_some() || self.drag_glide.is_some() || !self.drag_lift.settled(1.0) || !self.drag_stretch.settled(1.0)
             || self.center_guide>0.002 || self.center_lock_a>0.002 || self.t-self.center_lock_at<CENTER_SWEEP
             || (self.drag_a > 0.001 && self.drag_a < 0.999) || control_transition || self.follow.minimal();
@@ -4320,7 +4350,7 @@ impl App {
             || self.notice.as_ref().is_some_and(|a|a.source!=crate::extras::AlertSource::Internal&&self.t-a.at<0.95)
             || self.hud_alpha > 0.003 && self.hud_alpha < 0.997
             || !self.notice_width.settled(1.0);
-        let pet_visible=self.pet_a>0.01 && !self.open && !minimal_pill;
+        let pet_visible=self.pet_a*resident_alpha>0.01 && !self.open && !minimal_pill;
         let ambient=!self.glassy() && self.effective_skin()==model::Skin::Fluid && self.fluid.animating() || self.pomo.running && (self.open && self.page==1 || !self.open && !minimal_pill && self.notice.is_none() && bar::animations_enabled())
             || self.media.playing && (self.open && self.page==0 || !self.open && !minimal_pill && self.notice.is_none() && self.media.is_music())
             || self.notice.as_ref().is_some_and(|notice|notice.meeting.is_some())
@@ -4503,6 +4533,8 @@ impl App {
             let width=self.w.pos.min(width);
             let height=self.h.pos.min(height);
             Rect::from_min_size(Pos2::new(cx-width/2.0,top),Vec2::new(width,height))
+        } else if self.taskbar_lane.is_some() && !self.open && self.taskbar_notice.visible() {
+            Rect::from_min_size(Pos2::new(cx-self.w.pos/2.0,top),Vec2::new(self.w.pos,self.h.pos))
         } else if self.notice.is_some()&&!self.compact_notices()&&!self.open {
             let (w,h)=self.base_size();Rect::from_min_size(Pos2::new(cx-(w+8.0)/2.0,top),Vec2::new(w+8.0,h+6.0))
         } else if p > 0.04 || self.open {
@@ -4842,8 +4874,8 @@ impl App {
     }
 
     pub(crate) fn island_palette(&self)->Option<crate::skin_paint::Palette> {
-        // 没有岛体底色时，文字按任务栏的深浅取色。
-        if self.taskbar_embed()>0.5 {
+        // 嵌入和展开共用系统深浅色；常显胶囊保留用户选择的皮肤。
+        if self.taskbar_lane.is_some() && (!self.settings.taskbar_pill || self.taskbar_lift.pos > 0.40) {
             return Some(if self.taskbar_slot.is_some_and(|slot|slot.light) {crate::skin_paint::TASKBAR_LIGHT}else{crate::skin_paint::GLASS_DARK});
         }
         #[cfg(all(windows, feature = "sdk-material"))]
@@ -5309,8 +5341,8 @@ impl App {
                 // 悬停时轻微胀大：厚度方向胀得多一点（侧边停靠时厚度是宽度）。
                 let (sw,sh)=if self.side(){(SWELL.1,SWELL.0)}else{SWELL};
                 self.w.target = bw * sw;
-                // 给未读图标和相邻任务栏按钮留出位置，上弹的横幅不受空位限制。
-                if self.taskbar_lane.is_some() && self.notice.is_none() {self.w.target=self.w.target.min(self.resident_limit());}
+                // 给未读图标和相邻任务栏按钮留出位置。
+                if self.taskbar_lane.is_some() {self.w.target=self.w.target.min(self.resident_limit());}
                 self.h.target = bh * sh;
             }
         } else {
@@ -5343,7 +5375,7 @@ impl App {
         // 岛体宽度已经和版面对齐时，两者一起变；收起时直接换好，下次展开不会再挪位置。
         let follow_width=self.open && !self.page_width.settled(self.page_width.target) && (self.w.pos-self.page_width.pos).abs()<0.5;
         if !self.open && self.progress()<0.03 {self.page_width.snap(self.page_width.target);} else if !follow_width {self.page_width.step(dt);}
-        self.taskbar_lift.target=if self.taskbar_raised() {1.0}else{0.0};
+        self.taskbar_lift.target=if self.open {1.0}else{0.0};
         if self.open {
             let rate=self.settings.expand_speed.motion_rate();
             self.taskbar_lift.tune(OPEN_H.0*rate*rate,1.0);
@@ -5375,6 +5407,12 @@ impl App {
         if !self.open {
             if prev_w>=bw && self.w.pos<bw {self.w.snap(bw);}
             if prev_h>=bh && self.h.pos<bh {self.h.snap(bh);}
+        }
+        // 图标增减会立即改变可用空位。弹簧可以在空位内过渡，不能越过系统按钮。
+        if let Some(lane) = self.taskbar_lane.filter(|_| !self.open && self.taskbar_lift.pos < 0.001) {
+            let limit = self.resident_limit();
+            if self.w.pos > limit { self.w.pos = limit; self.w.vel = self.w.vel.min(0.0); }
+            if self.h.pos > lane.height { self.h.pos = lane.height; self.h.vel = self.h.vel.min(0.0); }
         }
         for d in &mut self.dots {
             d.step(dt);
@@ -5411,7 +5449,7 @@ impl App {
         if let Some(galley)=self.island_lyric_layout.clone().filter(|_|lyric_alpha>0.003) {
             let c=base.faded(lyric_alpha);
             let content_width=self.lyric_bar_width()-self.lyric_focus_space();
-            let width=self.w.pos.max(content_width);
+            let width=if self.taskbar_lane.is_some() && !self.open { self.lyric_bar_width() } else { self.w.pos.max(content_width) };
             let left=local_cx-width/2.0;
             let center_y=BAR_H/2.0;
             if let Some((image,texture))=&self.music_artwork {
@@ -5587,7 +5625,10 @@ impl App {
         if show_battery {paint::battery(&base.faded(lerp(layout.clearance(bar::BATTERY),1.0,m)), bpos.0, bpos.1, env.battery, env.charging, bk);}
 
         // 时钟：两个字号沿同一路径交叉淡化，避免逐帧换字号
-        let cpos = (lerp(pcx, hc, m), lerp(21.0, 23.0, m));
+        let baseline = if self.taskbar_lane.is_some() {
+            paint::clock_baseline(base, BAR_H*0.5, &clock, size::PILL_CLOCK)
+        } else {21.0};
+        let cpos = (lerp(pcx, hc, m), lerp(baseline, 23.0, m));
         let a_pill = (1.0 - smoothstep(0.25, 0.6, m)) * clock_clearance;
         let a_head = smoothstep(0.35, 0.75, m);
         if self.settings.show_clock && a_pill > 0.0 {
@@ -5680,7 +5721,9 @@ impl App {
         }
         if !self.compact_notices()&&p<0.1 {
             if let (Some(at),Some(x))=(self.notification_bell(),layout.x[bar::BELL]){
-                let x=local_cx+x;paint::bell(&base.scaled(x,14.0,1.2),x,14.0,theme::WHITE,paint::bell_swing(self.t-at));
+                let x=local_cx+x;
+                let y=if self.taskbar_lane.is_some(){BAR_H*0.5}else{14.0};
+                paint::bell(&base.scaled(x,y,1.2),x,y,theme::WHITE,paint::bell_swing(self.t-at));
                 base.circle(x+4.0,9.5,2.0,Color32::from_rgb(255,72,72));
                 if self.module_on(MAIL_PAGE)&&base.hit(x-14.0,3.0,28.0,25.0,"bell-mail").clicked(){self.show_page(MAIL_PAGE);}
             }
@@ -5744,7 +5787,13 @@ impl App {
     /// 常驻内容：顶部停靠走共享元素过渡（药丸里的电池、时钟飞到顶栏）；
     /// 左右停靠时竖排内容随展开淡出，顶栏随面板内容淡入。
     fn resident_header(&mut self, base: &Card, panel: Rect, cx: f32, p: f32, reveal: f32, env: &Env, resident_day: Option<&ResidentDay>, cmds: &mut Vec<Cmd>) {
-        if !self.side() {self.shared_header(base,cx,p,reveal,env,resident_day,cmds);return;}
+        if !self.side() {
+            let dy = if self.taskbar_lane.is_some() {
+                (panel.height()-BAR_H)*0.5*(1.0-smoothstep(0.0,0.08,p))
+            } else {0.0};
+            self.shared_header(&base.shifted(0.0,dy),cx,p,reveal,env,resident_day,cmds);
+            return;
+        }
         let bar_alpha=1.0-smoothstep(0.0,0.3,p);
         let minimal=self.effective_minimal()&&self.notification_bell().is_none();
         if bar_alpha>0.004 && !minimal {

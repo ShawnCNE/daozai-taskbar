@@ -125,6 +125,21 @@ impl Layout {
         for value in x.iter_mut().flatten() {*value-=width/2.0;}
         Self {width:width.max(96.0),x,widths,quotas}
     }
+    /// 用实际内容宽度重新计算两端留白，单个组件也不受默认最小宽度影响。
+    pub(crate) fn trim_padding(&mut self, padding: f32) {
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        for (x, width) in self.x.iter().zip(&self.widths) {
+            if let Some(x) = x {
+                left = left.min(x - width * 0.5);
+                right = right.max(x + width * 0.5);
+            }
+        }
+        if left <= right {
+            self.width = right - left + 2.0 * padding;
+            for x in self.x.iter_mut().flatten() { *x -= (left + right) * 0.5; }
+        }
+    }
     pub fn add_performance(&mut self,width:f32) {
         let extra=width+12.0;
         for x in self.x.iter_mut().flatten() {*x-=extra/2.0;}

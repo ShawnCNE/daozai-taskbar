@@ -941,8 +941,8 @@ impl App {
         let left = x - width / 2.0;
         // 按墨迹对齐：图标中心对准数字中线，温度墨迹左缘紧跟图标右缘留固定间距。
         let text = pill_temp_text(snapshot);
-        let base = 21.0;
         let (_, mid) = temp_ink(c, &text, theme::size::PILL_CLOCK, W::Bold);
+        let base = if self.taskbar_lane.is_some() {crate::app::BAR_H*0.5-mid} else {21.0};
         icon(c, left + PILL_ICON / 2.0, base + mid, PILL_ICON, weather::kind(snapshot.code, snapshot.day));
         // 持续刷新失败且数据超过两个刷新周期才降为灰色。
         let stale = self.weather_is_stale(snapshot);
